@@ -104,166 +104,218 @@ def _style_cal_axis(ax, ylim, ref: float = CONSTANT_CAL_POINT):
         ax.axhline(ref, color='0.45', lw=1, ls=':')
 
 
-# Learner families for the ranking-vs-calibration overview; marker = second
-# encoding because five hues cannot all be told apart in a scatter.
+# Learner families of the overview figures, keyed by the untuned name ('<l>_tuned' -> '<l>');
+# marker = second encoding because the hues cannot all be told apart in a scatter.
 LEARNER_FAMILY = {
-    'S': 'plug-in', 'S_tuned': 'plug-in', 'S-Qini_tuned': 'plug-in', 'T': 'plug-in', 'T_tuned': 'plug-in',
-    'Q': 'Q family', 'Q_tuned': 'Q family', 'Q-Simple': 'Q family', 'Q-Simple_tuned': 'Q family',
-    'Q-Simple-Qini_tuned': 'Q family', 'Q-Qini_tuned': 'Q family',
+    'S': 'plug-in', 'S-Qini': 'plug-in', 'T': 'plug-in',
+    'Q': 'Q family', 'Q-Simple': 'Q family', 'Q-Simple-Qini': 'Q family', 'Q-Qini': 'Q family',
     'X': 'difference', 'R': 'difference', 'DR': 'difference',
     'DR-S': 'DR direct', 'DR-T': 'DR direct', 'DR-Q': 'DR direct', 'DR-Q-Simple': 'DR direct',
     'DR-S log': 'DR log', 'DR-T log': 'DR log', 'DR-Q log': 'DR log', 'DR-Q-Simple log': 'DR log',
+    'EP': 'EP',
 }
 
 FAMILY_STYLE = {'plug-in': ('#2a78d6', 'o'), 'Q family': ('#eb6834', 's'), 'DR direct': ('#1baf7a', 'D'),
-                'difference': ('#e34948', '^'), 'DR log': ('#6250d6', 'v')}
+                'difference': ('#e34948', '^'), 'DR log': ('#6250d6', 'v'), 'EP': ('#c2378f', 'P')}
+
+# All tuned learners (tuned_params rows), EP included.
+LEARNERS_TUNED = tuple(l + '_tuned' for l in LEARNER_FAMILY)
 
 
-def plot_bias_vs_error(df: pd.DataFrame, convs: tuple = (200, 3200), cvrs: tuple = (0.002, 0.01, 0.05, 0.2),
-                       label: tuple = ('S', 'S_tuned', 'Q-Simple_tuned', 'T', 'X', 'R', 'DR',
-                                       'DR-T', 'DR-S', 'DR-Q', 'DR-T log'),
-                       err_max: float = 20, x_range: tuple = (-20, 4), figsize: tuple = (11, 4.4)) -> plt.Figure:
-    """Two ways to lose calibration: per learner and converter level, median level bias
-    (x) against median mean |log error| (y, log). y = |x| is the floor (level error only).
-    Points above ``err_max`` are pinned to it as open markers; only ``label`` gets text."""
-    d = df[df['cvr'].isin(cvrs) & df['conv'].isin(convs)].assign(e=lambda x: np.log(x['cal_point']))
-    g = d.groupby(['learner', 'conv']).agg(b=('bias_point', 'median'), e=('e', 'median')).reset_index()
-    fig, axes = plt.subplots(1, len(convs), figsize=figsize, sharex=True, sharey=True, squeeze=False)
-    for ax, conv in zip(axes[0], convs):
+def _base(learner: str) -> str:
+    return learner.removesuffix('_tuned')
+
+
+def _panel_data(df: pd.DataFrame, panels: tuple, cvrs: tuple, learners: tuple) -> pd.DataFrame:
+    """Rows of ``learners`` with a ``panel`` column: the converter count where the data have
+    ``cvr``/``conv`` (synthetic), else the dataset (one CVR, cvr = 0)."""
+    d = df[df['learner'].isin(learners)]
+    d = d.assign(panel=d['conv']) if 'cvr' in d else d.assign(panel=d['dataset'], cvr=0.0)
+    if cvrs is not None:
+        d = d[d['cvr'].isin(cvrs)]
+    return d[d['panel'].isin(panels)]
+
+
+def _panel_grid(n: int, ncols: int, figsize: tuple, sharey: bool = True):
+    """Shared-x grid with ``n`` panels (unused slots hidden); returns fig, list of axes."""
+    ncols = min(n, ncols)
+    fig, axes = plt.subplots(-(-n // ncols), ncols, figsize=figsize, sharex=True, sharey=sharey, squeeze=False)
+    axes = list(axes.flat)
+    for ax in axes[n:]:
+        ax.set_visible(False)
+    return fig, axes[:n]
+
+
+def _panel_title(panel, cvrs: list) -> str:
+    if not isinstance(panel, (int, np.integer)):
+        return str(panel)
+    span = _cvr_label(cvrs[0]) + ('' if len(cvrs) == 1 else f' to {_cvr_label(cvrs[-1])}')
+    return f'{panel:,} training converters (CVR {span})'
+
+
+def plot_bias_vs_error(df: pd.DataFrame, panels: tuple = (200, 3200), cvrs: tuple = (0.002, 0.01, 0.05, 0.2),
+                       learners: tuple = LEARNERS_TUNED, cal: str = 'cal_point',
+                       label: tuple = ('S', 'Q-Simple', 'T', 'X', 'R', 'DR', 'DR-T', 'DR-S', 'DR-Q',
+                                       'DR-T log', 'EP'),
+                       err_max: float = 2, x_range: tuple = (-1, 0.5), err_min: float = None,
+                       cal_ref: float = CONSTANT_CAL_POINT, ncols: int = 3, figsize: tuple = (11, 4.4)) -> plt.Figure:
+    """Two ways to lose calibration: per learner and panel (converter count, or dataset
+    without a ``cvr`` column), median level bias (x, column ``cal`` with 'cal' -> 'bias')
+    against median mean |log error| (y, log). y = |x| is the floor (level error only).
+    Points above ``err_max`` or outside ``x_range`` are pinned to the edge as open markers;
+    ``err_min``: lower y limit (None: from the data); only ``label`` (untuned names) gets
+    text; ``cal_ref``: constant-predictor line (None: none)."""
+    d = _panel_data(df, panels, cvrs, learners)
+    d = d.assign(e=np.log(d[cal]), b=d[cal.replace('cal', 'bias', 1)])
+    g = d.groupby(['learner', 'panel']).agg(b=('b', 'median'), e=('e', 'median')).reset_index()
+    fig, axes = _panel_grid(len(panels), ncols, figsize)
+    for ax, panel in zip(axes, panels):
         xs = np.linspace(*x_range, 401)
         ax.plot(xs, np.abs(xs), color='0.45', lw=1, ls=':')
-        ax.axhline(np.log(CONSTANT_CAL_POINT), color='0.75', lw=0.8, ls='--')
-        ax.text(x_range[0], np.log(CONSTANT_CAL_POINT) * 1.08, 'constant predictor', fontsize=7, color='0.45')
-        for _, r in g[g['conv'] == conv].iterrows():
-            color, marker = FAMILY_STYLE[LEARNER_FAMILY[r['learner']]]
-            off = not r['e'] <= err_max
+        if cal_ref is not None:
+            ax.axhline(np.log(cal_ref), color='0.75', lw=0.8, ls='--')
+            ax.text(x_range[0], np.log(cal_ref) * 1.08, 'constant predictor', fontsize=7, color='0.45')
+        for _, r in g[g['panel'] == panel].iterrows():
+            color, marker = FAMILY_STYLE[LEARNER_FAMILY[_base(r['learner'])]]
+            off = not (r['e'] <= err_max and x_range[0] <= r['b'] <= x_range[1])
             x = np.clip(r['b'], *x_range) if np.isfinite(r['b']) else x_range[1]
             y = err_max if off else r['e']
             ax.scatter(x, y, s=36, marker=marker, zorder=3, linewidths=1.2,
                        facecolors='none' if off else color, edgecolors=color)
-            if r['learner'] in label:
-                left = r['learner'] in ('S_tuned', 'DR-S')  # S_tuned sits on Q-Simple_tuned, DR-S on DR/R
-                dy = {'DR': 6, 'R': -5}.get(r['learner'], 2)
-                ax.annotate(r['learner'], (x, y), xytext=(-4 if left else 4, dy), textcoords='offset points',
-                            fontsize=7, color='0.25', ha='right' if left else 'left')
+            if _base(r['learner']) in label:
+                ax.annotate(_base(r['learner']), (x, y), xytext=(4, 2), textcoords='offset points',
+                            fontsize=7, color='0.25')
         ax.set_yscale('log')
-        ax.set_ylim(0.1, err_max * 1.6)
-        ax.set_xlim(x_range[0] - 0.3, x_range[1] + 0.8)
-        ax.set_title(f'{conv:,} training converters', fontsize=10)
+        ax.set_ylim(err_min or g['e'][g['e'] > 0].min() / 1.5, err_max * 1.6)
+        ax.set_xlim(x_range[0] - 0.05 * np.ptp(x_range), x_range[1] + 0.15 * np.ptp(x_range))
+        ax.set_title(_panel_title(panel, sorted(d.loc[d['panel'] == panel, 'cvr'].unique())), fontsize=10)
         ax.set_xlabel(r'level bias: median of mean $\Delta$')
         ax.grid(True, color='0.92', lw=0.6)
         ax.spines[['top', 'right']].set_visible(False)
-        _shade(ax, 'down', np.log(CONSTANT_CAL_POINT))
-    axes[0, 0].set_ylabel(r'error: median of mean $|\Delta|$ (log)')
-    for fam, (color, marker) in FAMILY_STYLE.items():
-        axes[0, 0].scatter([], [], color=color, marker=marker, label=fam)
-    axes[0, 0].scatter([], [], facecolors='none', edgecolors='0.4', marker='o', label=f'> {err_max:g} or inf')
-    fig.legend(*axes[0, 0].get_legend_handles_labels(), loc='upper center', ncol=len(FAMILY_STYLE) + 1,
-               frameon=False, bbox_to_anchor=(0.5, 1.03), fontsize=8)
-    fig.tight_layout(rect=(0, 0, 1, 0.93))
+        _shade(ax, 'down', None if cal_ref is None else np.log(cal_ref))
+    axes[0].set_ylabel(r'error: median of mean $|\Delta|$ (log)')
+    shown = {LEARNER_FAMILY[_base(l)] for l in g['learner']}
+    fams = [f for f in FAMILY_STYLE if f in shown]
+    for fam in fams:
+        axes[0].scatter([], [], color=FAMILY_STYLE[fam][0], marker=FAMILY_STYLE[fam][1], label=fam)
+    axes[0].scatter([], [], facecolors='none', edgecolors='0.4', marker='o', label='off scale (pinned)')
+    fig.legend(*axes[0].get_legend_handles_labels(), loc='upper center', ncol=len(fams) + 1,
+               frameon=False, bbox_to_anchor=(0.5, 1 + 0.13 / figsize[1]), fontsize=8)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.31 / figsize[1]))  # legend band of constant height
     return fig
 
 
-# Plug-in and Q-family learners, grey in plot_syn_untuned (no difference-to-ratio recovery).
-GREY_UNTUNED = ('S', 'T', 'Q', 'Q-Simple', 'DR-Q-Simple', 'DR-Q-Simple log')
+# Plug-in and Q-family learners, grey in plot_syn_learners (no difference-to-ratio recovery).
+GREY_LEARNERS = ('S', 'S-Qini', 'T', 'Q', 'Q-Simple', 'Q-Simple-Qini', 'Q-Qini', 'DR-Q-Simple', 'DR-Q-Simple log')
 
 
-# Per-learner (colour, line style) of plot_syn_untuned: family hue, shade + style tell the members apart.
-UNTUNED_STYLE = {
-    'S': ('0.2', '-'), 'T': ('0.45', '--'), 'Q': ('0.6', ':'), 'Q-Simple': ('0.6', '-'),
+# Per-learner (colour, line style) of plot_syn_learners, keyed by the untuned name:
+# family hue, shade + style tell the members apart.
+LEARNER_STYLE = {
+    'S': ('0.2', '-'), 'S-Qini': ('0.2', ':'), 'T': ('0.45', '--'), 'Q': ('0.6', ':'), 'Q-Simple': ('0.6', '-'),
+    'Q-Simple-Qini': ('0.6', '--'), 'Q-Qini': ('0.75', '--'),
     'DR-Q-Simple': ('0.35', '-.'), 'DR-Q-Simple log': ('0.5', (0, (1, 1))),
     'X': ('#e34948', '-'), 'R': ('#a32524', '--'), 'DR': ('#f29a99', ':'),
     'DR-S': ('#1baf7a', '-'), 'DR-T': ('#0d6e4b', '--'), 'DR-Q': ('#6fd8af', ':'),
     'DR-S log': ('#6250d6', '-'), 'DR-T log': ('#36289a', '--'), 'DR-Q log': ('#a59bec', ':'),
+    'EP': ('#c2378f', '-'),
 }
 
+# Line colour and legend text (if more than three members are shown) per colour group.
+GROUP_STYLE = {'grey': ('0.45', 'S, T, Q family'), 'difference': ('#e34948', 'X, R, AIPW-DR'),
+               'DR direct': ('#1baf7a', 'DR-S/T/Q direct'), 'DR log': ('#6250d6', 'DR-S/T/Q log'),
+               'EP': ('#c2378f', 'EP')}
 
-# Hand-placed label offsets (points[, horizontal alignment]) where default labels collide.
-LABEL_OFFSET = {(200, 'X'): (-4, 14), (200, 'R'): (-6, -8, 'right'), (200, 'DR'): (-6, 10, 'right'),
-                (200, 'DR-S'): (-2, -8, 'right'), (200, 'DR-Q'): (0, 14),
-                (3200, 'X'): (6, 8), (3200, 'R'): (-8, 2, 'right'), (3200, 'DR'): (8, -6),
-                (3200, 'DR-Q-Simple'): (-6, 14, 'right'), (3200, 'DR-S'): (24, -1),
-                (3200, 'DR-T'): (8, 12), (3200, 'DR-Q log'): (5, 10), (3200, 'DR-T log'): (5, -8)}
+# Hand-placed label offsets (points[, horizontal alignment]) where default labels collide,
+# keyed by (panel, untuned name); to be set from the tuned figures.
+LABEL_OFFSET = {}
+
+# Default learners of plot_syn_learners: every tuned learner except the Qini-tuned ones.
+LEARNERS_DEFAULT = tuple(l for l in LEARNERS_TUNED if 'Qini' not in l)
+
+# Main-text subset: S, T, Q-Simple, one member per other family, and EP.
+LEARNERS_MAIN = ('S_tuned', 'T_tuned', 'Q-Simple_tuned', 'X_tuned', 'DR-S_tuned', 'DR-S log_tuned', 'EP_tuned')
+
+# Qini at which the background of plot_syn_learners turns from red to green: half the oracle's 0.83.
+LEARNERS_QINI_REF = 0.83 / 2
+
+# x ticks of plot_syn_learners, in cal_point units.
+LEARNERS_TICKS = (1.02, 1.05, 1.1, 1.2, 1.3, 1.5, 2, 3, 5, 10, 100, 1e4)
 
 
-# Main-text subset of plot_syn_untuned: S, T, Q-Simple and one member per other family.
-UNTUNED_MAIN = ('S', 'T', 'Q-Simple', 'X', 'DR-S', 'DR-S log')
-
-# Qini at which the background of plot_syn_untuned turns from red to green: half the oracle's 0.83.
-UNTUNED_QINI_REF = 0.83 / 2
-
-# x ticks of plot_syn_untuned, in cal_point units.
-UNTUNED_TICKS = (1.2, 1.5, 2, 3, 5, 10, 100, 1e4)
-
-
-def plot_syn_untuned(df: pd.DataFrame, convs: tuple = (200, 3200),
-                     label: dict = None, learners: tuple = None,
-                     figsize: tuple = (11, 4.4)) -> plt.Figure:
-    """Untuned learners, one panel per converter count: mean Qini (y) against the
-    geometric-mean cal_point (x, double log), one line per learner through its CVRs,
-    open marker at the lowest. Infinite errors in a column on the right ('>').
-    ``label``: conv -> learners named at their lowest-CVR marker; ``learners``: subset
-    (e.g. ``UNTUNED_MAIN``, all labelled), default all."""
-    if learners is not None:
-        df = df[df['learner'].isin(learners)]
-        label = label or {c: learners for c in convs}
-    if label is None:
-        grey = ('S', 'Q-Simple', 'T', 'DR-Q-Simple', 'DR-Q-Simple log')
-        coloured = ('X', 'R', 'DR', 'DR-S', 'DR-T', 'DR-Q')
-        label = {200: grey + coloured, 3200: grey + coloured + ('DR-S log', 'DR-T log', 'DR-Q log')}
-    d = df[~df['learner'].str.contains('tuned') & df['conv'].isin(convs)]
-    g = (d.assign(lc=np.log(d['cal_point'])).groupby(['learner', 'conv', 'cvr'])
-         .agg(q=('qini_ratio', 'mean'), c=('lc', 'mean')).reset_index())  # c = log of the geometric mean
-    edge = 2 * g['c'][np.isfinite(g['c'])].max()  # infinity column, shared by both panels
-    fig, axes = plt.subplots(1, len(convs), figsize=figsize, sharex=True, sharey=True, squeeze=False)
-    for ax, conv in zip(axes[0], convs):
-        part = g[g['conv'] == conv]
+def plot_syn_learners(df: pd.DataFrame, panels: tuple = (200, 3200), cvrs: tuple = None,
+                      learners: tuple = LEARNERS_DEFAULT, label: dict = None, qini: str = 'qini_ratio',
+                      cal: str = 'cal_point', cal_ref: float = CONSTANT_CAL_POINT,
+                      qini_ref: float = LEARNERS_QINI_REF, xlim: tuple = (None, 2), ylim: tuple = (0.3, None),
+                      sharey: bool = True, ncols: int = 3, figsize: tuple = (11, 4.4)) -> plt.Figure:
+    """Mean ``qini`` (y) against the geometric-mean ``cal`` (x, double log), one panel per
+    converter count (or per dataset if ``df`` has no ``cvr`` column: one point per learner),
+    one line per learner through its CVRs, open marker at the lowest. ``xlim`` (cal units)
+    and ``ylim``: axis limits (None: from the data); values beyond are pinned to the edge
+    ('>' right, 'v' bottom, '^' top). ``label``: panel -> learners named at their lowest-CVR marker
+    (default all); ``cal_ref``/``qini_ref``: constant-predictor line and background (None: none)."""
+    d = _panel_data(df, panels, cvrs, learners)
+    label = label or {p: learners for p in panels}
+    g = (d.assign(lc=np.log(d[cal])).groupby(['learner', 'panel', 'cvr'])
+         .agg(q=(qini, 'mean'), c=('lc', 'mean')).reset_index())  # c = log of the geometric mean
+    fin = g['c'][np.isfinite(g['c'])]
+    lo = np.log(xlim[0]) if xlim[0] else min(np.log(1.15), fin.min() / 1.15)
+    hi = np.log(xlim[1]) if xlim[1] else 1.3 * fin.max()
+    ylo, yhi = ylim
+    fig, axes = _panel_grid(len(panels), ncols, figsize, sharey)
+    for ax, panel in zip(axes, panels):
+        part = g[g['panel'] == panel]
         for learner, p in part.groupby('learner'):
             p = p.sort_values('cvr')
-            color, ls = UNTUNED_STYLE[learner]
-            z = 2 if learner in GREY_UNTUNED else 3
-            x = p['c'].where(np.isfinite(p['c']), edge)
-            ax.plot(x, p['q'], color=color, ls=ls, lw=1.8, zorder=z)
-            ax.plot(x.iloc[0], p['q'].iloc[0], 'o', color=color, ms=7, mfc='white', mew=1.4, zorder=z + 2)
-            inf = ~np.isfinite(p['c'])
-            ax.plot(x[inf], p['q'][inf], '>', color=color, ms=5, zorder=z + 1)
-            if learner in label.get(conv, ()):
-                name = 'Q, Q-Simple' if learner == 'Q-Simple' and learners is None else learner
-                off = LABEL_OFFSET.get((conv, learner), (5, -3))
-                ax.annotate(name, (x.iloc[0], p['q'].iloc[0]), xytext=off[:2], textcoords='offset points',
+            base = _base(learner)
+            color, ls = LEARNER_STYLE[base]
+            z = 2 if base in GREY_LEARNERS else 3
+            x, y = p['c'].clip(upper=hi), p['q'].clip(ylo, yhi)  # pinned to the edges
+            ax.plot(x, y, color=color, ls=ls, lw=1.8, zorder=z)
+            ax.plot(x.iloc[0], y.iloc[0], 'o', color=color, ms=7, mfc='white', mew=1.4, zorder=z + 2)
+            for m, out in (('>', p['c'] > hi), ('v', p['q'] < (ylo if ylo is not None else -np.inf)),
+                           ('^', p['q'] > (yhi if yhi is not None else np.inf))):
+                if out.any():  # (an empty unclipped line would break tight_layout)
+                    ax.plot(x[out], y[out], m, color=color, ms=6, zorder=z + 3, clip_on=False)
+            if learner in label.get(panel, ()):
+                off = LABEL_OFFSET.get((panel, base), (5, -3))
+                ax.annotate(base, (x.iloc[0], y.iloc[0]), xytext=off[:2], textcoords='offset points',
                             fontsize=7, color=color if z == 3 else '0.25', va='top',
                             ha=off[2] if len(off) > 2 else 'left')
-        ref = np.log(CONSTANT_CAL_POINT)
-        ax.axvline(ref, color='0.45', lw=1, ls=':')
-        ax.text(ref, 0.02, ' constant', fontsize=7.5, color='0.45', transform=ax.get_xaxis_transform())
-        ax.axvline(edge, color='0.8', lw=0.8)
-        ax.text(edge, 0.97, r'$\infty$ ', fontsize=9, color='0.45', ha='right', va='top',
-                transform=ax.get_xaxis_transform())
+        if cal_ref is not None:
+            ax.axvline(np.log(cal_ref), color='0.45', lw=1, ls=':')
+            ax.text(np.log(cal_ref), 0.02, ' constant', fontsize=7.5, color='0.45',
+                    transform=ax.get_xaxis_transform())
         ax.set_xscale('log')
-        ax.set_xticks([np.log(t) for t in UNTUNED_TICKS],
-                      [f'{t:g}' if t < 1e3 else f'$10^{{{np.log10(t):.0f}}}$' for t in UNTUNED_TICKS])
+        ticks = [t for t in LEARNERS_TICKS if lo <= np.log(t) <= hi]
+        ax.set_xticks([np.log(t) for t in ticks], [f'{t:g}' if t < 1e3 else f'$10^{{{np.log10(t):.0f}}}$' for t in ticks])
         ax.minorticks_off()
-        cvrs = sorted(part['cvr'].unique())
-        ax.set_title(f'{conv:,} training converters (CVR {_cvr_label(cvrs[0])} to {_cvr_label(cvrs[-1])})',
-                     fontsize=10)
-        ax.set_xlabel(r'calibration error cal$_\mathrm{point}$ (geometric mean, double log)')
+        ax.set_title(_panel_title(panel, sorted(part['cvr'].unique())), fontsize=10)
+        ax.set_xlabel('calibration error (geometric mean)')
         ax.grid(True, color='0.92', lw=0.6)
         ax.spines[['top', 'right']].set_visible(False)
-    axes[0, 0].set_xlim(np.log(1.15), edge * 1.3)
-    for ax in axes[0]:
-        _shade_2d(ax, 'down', np.log(CONSTANT_CAL_POINT), 'up', UNTUNED_QINI_REF, alpha=(0.25, 0.08))
-    axes[0, 0].set_ylabel('Qini (mean)')
-    handles = [plt.Line2D([], [], color=c, lw=2, label=t)
-               for c, t in zip(('0.45', '#e34948', '#1baf7a', '#6250d6'),
-                               ('S, T, Q family', 'X, R, AIPW-DR', 'DR-S/T/Q direct', 'DR-S/T/Q log')
-                               if learners is None else
-                               ('S, T, Q-Simple', 'X (difference-based)', 'DR-S (augmentation)',
-                                'DR-S log (augmentation)'))]
+    for ax in axes:
+        ax.set_xlim(lo, hi * 1.04)
+        ax.set_ylim(None if ylo is None else ylo - 0.015, None if yhi is None else yhi + 0.015)
+    if cal_ref is not None and qini_ref is not None:
+        for ax in axes:
+            _shade_2d(ax, 'down', np.log(cal_ref), 'up', qini_ref, alpha=(0.25, 0.08))
+    for ax in axes[:-1]:  # x label only on the lowest panel of each column
+        if any(b.get_position().x0 == ax.get_position().x0 and b.get_position().y0 < ax.get_position().y0
+               for b in axes):
+            ax.set_xlabel('')
+    axes[0].set_ylabel('Qini (mean)')
+    groups = {}  # colour group -> members shown
+    for b in (_base(l) for l in learners if l in set(g['learner'])):
+        groups.setdefault('grey' if b in GREY_LEARNERS else LEARNER_FAMILY[b], []).append(b)
+    handles = [plt.Line2D([], [], color=c, lw=2, label=', '.join('AIPW-DR' if m == 'DR' else m for m in groups[k])
+                          if len(groups[k]) <= 3 else name)
+               for k, (c, name) in GROUP_STYLE.items() if k in groups]
     handles += [plt.Line2D([], [], color='0.3', marker='o', mfc='white', ls='', ms=7, label='lowest CVR'),
-                plt.Line2D([], [], color='0.3', marker='>', ls='', ms=5, label='infinite error')]
+                plt.Line2D([], [], color='0.3', marker='>', ls='', ms=5, label='off scale (pinned)')]
     fig.legend(handles=handles, loc='upper center', ncol=len(handles), frameon=False,
-               bbox_to_anchor=(0.5, 1.04), fontsize=8)
-    fig.tight_layout(rect=(0, 0, 1, 0.93))
+               bbox_to_anchor=(0.5, 1 + 0.18 / figsize[1]), fontsize=8)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.31 / figsize[1]))  # legend band of constant height
     return fig
 
 
@@ -326,7 +378,7 @@ def plot_syn_tuning_main(df: pd.DataFrame, oracle: pd.DataFrame = None, corridor
         _style_conv_axis(ax, convs)
         ax.set_title(title, fontsize=10)
         ax.set_ylabel(ylabel)
-    _shade(axes[0], 'up', UNTUNED_QINI_REF)
+    _shade(axes[0], 'up', LEARNERS_QINI_REF)
     _shade(axes[1], 'down', CONSTANT_CAL_POINT)
     _shade(axes[2], 'up', 0.5)
     _tuning_legend(fig, axes[0], 1.0, lines=lines)
@@ -335,16 +387,59 @@ def plot_syn_tuning_main(df: pd.DataFrame, oracle: pd.DataFrame = None, corridor
     return fig
 
 
+# (name, colour, marker, tuned learners) of the spread figure; palette checked for CVD
+# (one pair in the 6-8 band -> markers and direct labels as second encoding).
+SPREAD_GROUPS = (
+    ('Q-Simple, Q, T, EP', '#eb6834', 'D', ('Q-Simple_tuned', 'Q_tuned', 'T_tuned', 'EP_tuned')),
+    ('S log-loss', '#6aa3e8', 'o', ('S_tuned',)),
+    ('Qini-tuned', '#1d4f91', '^', ('S-Qini_tuned', 'Q-Simple-Qini_tuned')),
+    ('X, R, AIPW-DR', '#e34948', 'v', ('X_tuned', 'R_tuned', 'DR_tuned')),
+    ('DR direct', '#1baf7a', 's', ('DR-S_tuned', 'DR-T_tuned', 'DR-Q_tuned', 'DR-Q-Simple_tuned')),
+    ('DR log', '#6250d6', 'P', ('DR-S log_tuned', 'DR-T log_tuned', 'DR-Q log_tuned', 'DR-Q-Simple log_tuned')))
+
+
+def plot_syn_spread(df: pd.DataFrame, style: str = 'lines', corridor: tuple = (0.8, 1.25),
+                    figsize: tuple = (11, 4.2)) -> plt.Figure:
+    """Share of runs with slope_point in ``corridor`` against ``conv``, pooled over CVRs.
+    ``style`` 'lines': one line per learner in its group colour (members by line style,
+    legend: one column per group); 'band': group mean with min-max band over its members."""
+    convs = sorted(df['conv'].unique())
+    share = df['slope_point'].between(*corridor).groupby([df['learner'], df['conv']]).mean()
+    rows = max(len(g[3]) for g in SPREAD_GROUPS) if style == 'lines' else 1
+    fig, ax = plt.subplots(figsize=figsize)
+    handles = []
+    for name, color, marker, members in SPREAD_GROUPS:
+        m = [l for l in members if l in share.index.get_level_values(0)]
+        w = share.loc[m].unstack(0).reindex(convs)
+        if style == 'band':
+            ax.fill_between(convs, w.min(axis=1), w.max(axis=1), color=color, alpha=0.15, lw=0)
+            handles += ax.plot(convs, w.mean(axis=1), color=color, marker=marker, ms=6, lw=2, label=name)
+            continue
+        for k, l in enumerate(m):
+            handles += ax.plot(convs, w[l], color=color, marker=marker, ms=5, lw=1.6,
+                               ls=('-', '--', ':', '-.')[k], label=TABLE_NAMES.get(l, _base(l)))
+        handles += [plt.Line2D([], [], ls='', label=' ')] * (rows - len(m))  # pad the column
+    _style_conv_axis(ax, convs)
+    ax.set_ylim(-0.03, 1.03)
+    ax.set_ylabel(f'share of runs with slope in [{corridor[0]:g}, {corridor[1]:g}]')
+    ax.set_xlabel('training converters')
+    _shade(ax, 'up', 0.5)
+    top = 1 - (0.12 + 0.2 * rows) / figsize[1]
+    fig.legend(handles=handles, loc='upper center', ncol=len(SPREAD_GROUPS), frameon=False,
+               bbox_to_anchor=(0.5, 1.0), fontsize=8, handlelength=2.6)
+    fig.tight_layout(rect=(0, 0, 1, top))
+    return fig
+
+
 # --- Real data: shared helpers ----------------------------------------------
 
 def _tuning_dataset_lines(row, df: pd.DataFrame, by: str, names: list, cols: tuple, corridor: tuple,
-                          cal_max: float = None, starred: set = (), qini_ref: float = 0):
-    """``TUNING_MAIN`` lines over the datasets ``names`` (equidistant, CVR in the tick
-    label, '*' for ``starred``): mean ``cols[0]``, geometric mean ``cols[1]`` (pinned to
-    ``cal_max`` as open marker) and share of runs with ``cols[2]`` in ``corridor``."""
-    from datasets import CONVERSION_RATES
+                          cal_max: float = None, starred: set = (), qini_ref: float = 0, lines: tuple = TUNING_MAIN):
+    """``lines`` over the datasets ``names`` (equidistant, '*' for ``starred``): mean
+    ``cols[0]``, geometric mean ``cols[1]`` (pinned to ``cal_max`` as open marker) and
+    share of runs with ``cols[2]`` in ``corridor``."""
     q, c, s = cols
-    for learner, color, marker, name in TUNING_MAIN:
+    for learner, color, marker, name in lines:
         p = df[df['learner'] == learner]
         if p.empty:
             continue
@@ -363,8 +458,7 @@ def _tuning_dataset_lines(row, df: pd.DataFrame, by: str, names: list, cols: tup
                     label=name)
             ax.plot(x[over], y[over], ls='none', marker=marker, ms=6, mfc='white', mec=color)
     for ax in row:
-        ax.set_xticks(range(len(names)), [f'{n}{"*" if n in starred else ""}\n({_cvr_label(CONVERSION_RATES[n])})'
-                                          for n in names], fontsize=7.5)
+        ax.set_xticks(range(len(names)), [f'{n}{"*" if n in starred else ""}' for n in names], fontsize=7.5)
         ax.set_xlim(-0.4, len(names) - 0.6)
         ax.grid(True, axis='y', color='0.92', lw=0.6)
         ax.spines[['top', 'right']].set_visible(False)
@@ -402,11 +496,15 @@ def nb_factors(metric: str, log: bool, path: str = STEST_SUMMARY) -> dict:
     return s[s['metric'] == _STEST_METRIC[(metric, log)]].groupby('dataset')['nb_factor'].max().to_dict()
 
 
+# Display order of the randomized datasets: ascending test-set converters.
+RCT_ORDER = ['H(Conv)', 'Twins', 'H(Vis)', 'Lenta', 'Criteo', 'MegaFon', 'X5']
+
+
 def _add_rct_cell(df: pd.DataFrame) -> pd.DataFrame:
-    from datasets import RCT_BASES, _RCT_POOL_CONVERTERS
+    from datasets import _RCT_POOL_CONVERTERS
     base, lvl = df['dataset'].str.rsplit('_', n=1, expand=True).T.to_numpy()
     conv = [_RCT_POOL_CONVERTERS[b] if l == 'all' else int(l) for b, l in zip(base, lvl)]
-    return df.assign(base=pd.Categorical(base, RCT_BASES, ordered=True), lvl=lvl, conv=conv)
+    return df.assign(base=pd.Categorical(base, RCT_ORDER, ordered=True), lvl=lvl, conv=conv)
 
 
 def load_rct(path: str = 'results/results_rct.csv') -> pd.DataFrame:
@@ -427,23 +525,29 @@ def rct_factors(df: pd.DataFrame, metric: str, log: bool) -> dict:
     return {str(b): f[ds] for b, ds in cell.items() if ds in f}
 
 
+# (learner, colour, marker, legend label) of the RCT figure (palette checked for CVD).
+RCT_LINES = (('S-Qini_tuned', '#257de0', '^', 'S Qini'), ('R_tuned', '#e6aa00', 'v', 'R'),
+             ('Q-Simple_tuned', '#eb6834', 'D', 'Q-Simple'), ('T_tuned', '#1baf7a', 's', 'T'),
+             ('EP_tuned', '#c2378f', 'P', 'EP'))
+
+
 def plot_rct_tuning(df: pd.DataFrame, corridor: tuple = (0.8, 1.25), cal_max: float = 2.0,
-                    figsize: tuple = (11.5, 3.8)) -> plt.Figure:
-    """``plot_syn_tuning_main`` on the randomized datasets (whole pool starred), sorted by
-    CVR; Qini as a share of the best variant's mean Qini on that dataset."""
-    df = df[df['learner'].isin([t[0] for t in TUNING_MAIN])]
+                    figsize: tuple = (11.5, 3.8), lines: tuple = RCT_LINES) -> plt.Figure:
+    """``lines`` as in ``plot_syn_tuning_main`` on the randomized datasets (whole pool starred),
+    in ``RCT_ORDER``; Qini as a share of the best learner's mean Qini shown on that dataset."""
+    df = df[df['learner'].isin([t[0] for t in lines])]
     names = [str(b) for b in _bases(df)]
     best = df.groupby(['base', 'learner'], observed=True)['qini_ratio'].mean().groupby('base', observed=True).max()
     df = df.assign(qini_share=df['qini_ratio'] / df['base'].map(best).astype(float))
     starred = set(df.loc[df['lvl'] == 'all', 'base'].astype(str))
     fig, row = plt.subplots(1, 3, figsize=figsize)
     _tuning_dataset_lines(row, df, 'base', names, ('qini_share', 'cal_binned', 'slope_binned'),
-                          corridor, cal_max, starred, qini_ref=0.5)
+                          corridor, cal_max, starred, qini_ref=0.5, lines=lines)
     _tuning_titles(row, corridor)
     for ax, ylabel in zip(row, ('Qini / best variant shown', r'cal$_\mathrm{binned}$ (geometric mean, log)',
                                 'share of seeds')):
         ax.set_ylabel(ylabel)
-    _tuning_legend(fig, row[0], 1.0)
+    _tuning_legend(fig, row[0], 1.0, lines=lines)
     fig.tight_layout(rect=(0, 0, 1, 0.93))
     return fig
 
@@ -459,16 +563,23 @@ def load_obs(path: str = 'results/results_obs.csv') -> pd.DataFrame:
 
 
 # --- Appendix tables ----------------------------------------------------------
-# Learner groups, split by a rule: plug-in, Q family, difference-based,
-# direct-scale and log-scale augmentations, tuned variants.
-TABLE_GROUPS = (('S', 'T'), ('Q', 'Q-Simple'), ('X', 'R', 'DR'),
-                ('DR-S', 'DR-T', 'DR-Q', 'DR-Q-Simple'), ('DR-S log', 'DR-T log', 'DR-Q log', 'DR-Q-Simple log'),
-                ('S_tuned', 'S-Qini_tuned', 'T_tuned', 'Q-Simple_tuned', 'Q-Simple-Qini_tuned', 'Q_tuned', 'Q-Qini_tuned'))
-TABLE_NAMES = {'DR': 'AIPW-DR', 'S_tuned': 'S (log-loss)', 'S-Qini_tuned': 'S (Qini)', 'T_tuned': 'T (log-loss)',
-               'Q-Simple_tuned': 'Q-Simple (log-loss)', 'Q-Simple-Qini_tuned': 'Q-Simple (Qini)',
-               'Q_tuned': 'Q (log-loss)', 'Q-Qini_tuned': 'Q (Qini)'}
-UNTUNED_OF = {'S_tuned': 'S', 'S-Qini_tuned': 'S', 'T_tuned': 'T', 'Q-Simple_tuned': 'Q-Simple',
-              'Q-Simple-Qini_tuned': 'Q-Simple', 'Q_tuned': 'Q', 'Q-Qini_tuned': 'Q'}
+# Learner groups of the untuned tables: plug-in, Q family, difference-based,
+# direct-scale and log-scale augmentations, EP.
+UNTUNED_GROUPS = (('S', 'T'), ('Q', 'Q-Simple'), ('X', 'R', 'DR'),
+                  ('DR-S', 'DR-T', 'DR-Q', 'DR-Q-Simple'), ('DR-S log', 'DR-T log', 'DR-Q log', 'DR-Q-Simple log'),
+                  ('EP',))
+# Main tables: every tuned learner, same groups (S and Q family also tuned on Qini).
+TABLE_GROUPS = ((('S_tuned', 'S-Qini_tuned', 'T_tuned'),
+                 ('Q-Simple_tuned', 'Q-Simple-Qini_tuned', 'Q_tuned', 'Q-Qini_tuned'))
+                + tuple(tuple(l + '_tuned' for l in g) for g in UNTUNED_GROUPS[2:]))
+TABLE_NAMES = {'S_tuned': 'S (log-loss)', 'S-Qini_tuned': 'S (Qini)', 'Q-Simple_tuned': 'Q-Simple (log-loss)',
+               'Q-Simple-Qini_tuned': 'Q-Simple (Qini)', 'Q_tuned': 'Q (log-loss)', 'Q-Qini_tuned': 'Q (Qini)'}
+# Untuned tables: dagger = differs from its (log-loss) tuned version.
+TUNED_OF = {l: l + '_tuned' for g in UNTUNED_GROUPS for l in g}
+
+
+def _name(learner: str) -> str:
+    return TABLE_NAMES.get(learner) or {'DR': 'AIPW-DR'}.get(_base(learner), _base(learner))
 
 
 def _fmt_cal(v: float) -> str:
@@ -480,11 +591,16 @@ def _fmt_cal(v: float) -> str:
 
 
 def table_full(df: pd.DataFrame, by: str, cols: list, metric: str, log: bool = False,
-               slope: str = None, factors: dict = None, corridor: tuple = (0.8, 1.25)) -> str:
-    """LaTeX tabular: one row per learner (TABLE_GROUPS), one column per ``cols`` value of ``by``.
-    Mean ``metric`` (geometric if ``log``, best in bold); below it the corrected SE, or with
-    ``slope`` the share of seeds in ``corridor``. Dagger: tuned differs from untuned,
+               slope: str = None, factors: dict = None, corridor: tuple = (0.8, 1.25),
+               groups: tuple = TABLE_GROUPS, ref: dict = None) -> str:
+    """LaTeX tabular: one row per learner (``groups``), one column per ``cols`` value of ``by``.
+    Mean ``metric`` (geometric if ``log``); below it the corrected SE, or with ``slope`` the
+    share of seeds in ``corridor``. Bold: the best and every learner not significantly worse;
+    dagger: differs from ``ref[learner]``. Significant: paired over (dataset, seed),
     |t| > 2 with Var = s^2 (1/J + f), f from ``factors`` or RCT_NB."""
+    ref = ref or {}
+    shown = [l for g in groups for l in g]
+    df = df[df['learner'].isin(shown + [ref[l] for l in shown if l in ref])]  # refs: daggers only
     key = df[by].astype(str)
     v = (np.log(df[metric]) if log else df[metric]).replace(-np.inf, np.nan)
     g = v.groupby([df['learner'], key])
@@ -497,12 +613,17 @@ def table_full(df: pd.DataFrame, by: str, cols: list, metric: str, log: bool = F
     else:
         second = g.std().unstack() * np.sqrt(1 / g.count().unstack() + f)
     wide = v.groupby([df['learner'], key, df['dataset'], df['seed']]).first().unstack('learner')
-    finite = mean.where(np.isfinite(mean))
+    present = [l for l in shown if l in mean.index]
+    finite = mean.loc[present].where(np.isfinite(mean.loc[present]))
     best = finite.idxmin() if log else finite.idxmax()
-    present = set(df['learner'])
+
+    def sig(a, b, c):  # paired difference of a and b significant in column c
+        d = (wide[a] - wide[b]).xs(c, level=0).replace([np.inf, -np.inf], np.nan).dropna()
+        return len(d) > 1 and abs(d.mean()) > 2 * d.std() * np.sqrt(1 / len(d) + f[c])
+
     lines = [r'\begin{tabular}{l|' + 'r' * len(cols) + '}', r'\hline',
              'Learner & ' + ' & '.join(cols) + r' \\']
-    for group in TABLE_GROUPS:
+    for group in groups:
         group = [l for l in group if l in present]
         if group:
             lines.append(r'\hline')
@@ -515,17 +636,16 @@ def table_full(df: pd.DataFrame, by: str, cols: list, metric: str, log: bool = F
                     small.append('')
                     continue
                 txt = _fmt_cal(np.exp(m)) if log else f'{m:.3f}'.replace('-', '$-$')
-                if best.get(c) == l:
+                b = best.get(c)
+                worse = isinstance(b, str) and (m > mean.loc[b, c] if log else m < mean.loc[b, c])
+                if np.isfinite(m) and isinstance(b, str) and not (worse and sig(l, b, c)):
                     txt = r'\textbf{' + txt + '}'
-                if l in UNTUNED_OF and UNTUNED_OF[l] in wide.columns:
-                    d = (wide[l] - wide[UNTUNED_OF[l]]).xs(c, level=0)
-                    d = d.replace([np.inf, -np.inf], np.nan).dropna()
-                    if len(d) > 1 and abs(d.mean()) > 2 * d.std() * np.sqrt(1 / len(d) + f[c]):
-                        txt += r'$^\dagger$'
+                if l in ref and ref[l] in wide.columns and sig(l, ref[l], c):
+                    txt += r'$^\dagger$'
                 main.append(txt)
                 x = second.loc[l].get(c, np.nan)
                 small.append('--' if np.isnan(x) else (f'{x:.0%}'.replace('%', r'\%') if slope else f'({x:.3f})'))
-            lines.append(TABLE_NAMES.get(l, l) + ' & ' + ' & '.join(main) + r' \\')
+            lines.append(_name(l) + ' & ' + ' & '.join(main) + r' \\')
             lines.append(' & ' + ' & '.join(r'\scriptsize ' + t for t in small) + r' \\[2pt]')
     return '\n'.join(lines + [r'\hline', r'\end{tabular}'])
 
@@ -584,17 +704,22 @@ def _fmt_n(n: int) -> str:
     return f'{n / 1e6:.1f}M' if n >= 1e6 else f'{n / 1e3:.0f}k' if n >= 1e4 else f'{n / 1e3:.1f}k'
 
 
-def table_datasets(stats: pd.DataFrame, converters: dict = None) -> str:
-    """Dataset table: n, conversion rate, treated share, training-pool
-    converters (if given), domain; rows in the order of ``stats``."""
-    head = ['Dataset', '$n$', 'CVR', 'Treat.'] + (['Converters'] if converters else []) + ['Domain']
-    lines = [r'\begin{tabular}{lrrr%sl}' % ('r' if converters else ''), r'\toprule',
+def table_datasets(stats: pd.DataFrame, converters: dict = None, test_cap: int = None) -> str:
+    """Dataset table: n, conversion rate, treated share, training-pool converters
+    (if given), expected test-set converters (if ``test_cap``: 20% split capped at
+    ``test_cap`` units), domain; rows in the order of ``stats``."""
+    fmt = lambda v: f'{v:,}'.replace(',', '{,}')
+    head = ['Dataset', '$n$', 'CVR', 'Treat.'] + (['Converters'] if converters else []) \
+        + (['Test'] if test_cap else []) + ['Domain']
+    lines = [r'\begin{tabular}{lrrr%sl}' % ('r' * (bool(converters) + bool(test_cap))), r'\toprule',
              ' & '.join(head) + r' \\', r'\midrule']
     for name, r in stats.iterrows():
         label, domain = DATASET_INFO[name]
         cells = [label, _fmt_n(r['n']), f"{100 * r['cvr']:.1f}\\%", f"{100 * r['treat']:.1f}\\%"]
         if converters:
-            cells.append(f'{converters[name]:,}'.replace(',', '{,}'))
+            cells.append(fmt(converters[name]))
+        if test_cap:
+            cells.append(fmt(int(round(min(round(0.2 * r['n']), test_cap) * r['cvr']))))
         lines.append(' & '.join(cells + [domain]) + r' \\')
     return '\n'.join(lines + [r'\bottomrule', r'\end{tabular}'])
 
@@ -611,6 +736,42 @@ def table_search_space() -> str:
     for name, (_, lo, hi, log) in SEARCH_SPACE.items():
         rng = f'{_fmt_bound(lo)}--{_fmt_bound(hi)}' + (r' ($\log$)' if log else '')
         lines.append(r'\texttt{%s} & %s \\' % (name.replace('_', r'\_'), rng))
+    return '\n'.join(lines + [r'\bottomrule', r'\end{tabular}'])
+
+
+def _tuning_rows(learner: str, dataset: str) -> tuple:
+    """(own, reused) tuned-params rows of a tuned learner on ``dataset``."""
+    from benchmark import STAGE2, needs_ep_e
+    e = ['Q'] if needs_ep_e(dataset) else []
+    if learner in STAGE2:
+        own = ['X1', 'X0'] if learner == 'X' else [learner]
+        return own, [r for r in STAGE2[learner].values() if r not in own and (r != 'Q' or e)]
+    return {'T': (['T1', 'T0'], []), 'Q': (['Q'], ['Q-Simple']), 'Q-Qini': (['Q-Qini'], ['Q', 'Q-Simple']),
+            'EP': (['EP'], ['T1', 'T0'] + e)}.get(learner, ([learner], []))
+
+
+def table_tuning_hours(parts: dict, path: str = 'results/tuned_params.csv') -> str:
+    """Tuning hours per tuned learner, summed over each part's datasets (``parts``:
+    column name -> datasets): own models, and with the reused tuned nuisance models."""
+    t = pd.read_csv(path).set_index(['learner', 'dataset'])['seconds'] / 3600
+    lines = [r'\begin{tabular}{l' + 'rr' * len(parts) + '}', r'\toprule',
+             ' & ' + ' & '.join(r'\multicolumn{2}{c}{%s}' % p for p in parts) + r' \\',
+             'Learner' + ' & own & total' * len(parts) + r' \\', r'\midrule']
+    for group in TABLE_GROUPS:
+        for l in group:
+            cells = []
+            for ds in parts.values():
+                own, total = 0.0, 0.0
+                for d in ds:
+                    o, r = _tuning_rows(_base(l), d)
+                    if not all((x, d) in t.index for x in o + r):
+                        own = total = np.nan
+                        break
+                    own += sum(t[(x, d)] for x in o)
+                    total += sum(t[(x, d)] for x in o + r)
+                cells += ['--', '--'] if np.isnan(own) else [f'{own:.1f}', f'{total:.1f}']
+            if set(cells) != {'--'}:
+                lines.append(_name(l) + ' & ' + ' & '.join(cells) + r' \\')
     return '\n'.join(lines + [r'\bottomrule', r'\end{tabular}'])
 
 

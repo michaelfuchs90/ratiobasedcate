@@ -18,7 +18,7 @@ import lightgbm as lgb
 from joblib import Parallel, delayed
 from tqdm import tqdm
 
-from datasets import get_dataset
+from datasets import get_dataset, OBS_DATASETS
 from learner import get_learner, clip, EPS, EPS_BOUNDS, LGBM_PARAMS
 from metrics import qini_coefficient_ratio, calibration_ratio
 
@@ -26,19 +26,58 @@ from metrics import qini_coefficient_ratio, calibration_ratio
 # '<name>_tuned' uses the params tune.py stored for <name>; *-Qini: tuned on CV Qini.
 TUNED_SUFFIX = '_tuned'
 TUNED_MODEL = {'S-Qini': 'S', 'Q-Simple-Qini': 'Q-Simple', 'Q-Qini': 'Q'}  # tuned-params row -> learner class
-TUNED_PARAMS_CSV = 'results/tuned_params.csv'
+TUNED_PARAMS_BASE = 'results/tuned_params.csv'
+# A run in parallel to the main notebook (benchmark_kopie.ipynb) writes its tuned rows to its own
+# file, set by this env var (also seen by joblib workers); reading merges it with the base file.
+TUNED_PARAMS_CSV = os.environ.get('RATIOCATE_TUNED_CSV', TUNED_PARAMS_BASE)
+
+# Stage-2 tuning (tune.py, CV weighted MSE of the second-stage target): tuned learner ->
+# {fit kwarg: tuned-params row}. Nuisances reuse tuned rows ('M' = Y on X, log-loss);
+# 'e_params' only without a design propensity. Difference learners also convert to the
+# ratio with the tuned T0 model (DIFFERENCE).
+_FINAL = ('final_params', 'tau1_params', 'tau0_params')
+STAGE2 = {'DR': dict(m1_params='T1', m0_params='T0', e_params='Q', final_params='DR'),
+          'R': dict(m_params='M', e_params='Q', final_params='R'),
+          'X': dict(m1_params='T1', m0_params='T0', e_params='Q', tau1_params='X1', tau0_params='X0')}
+for _sc in ('', ' log'):
+    STAGE2['DR-T' + _sc] = dict(m1_params='T1', m0_params='T0', e_params='Q', final_params='DR-T' + _sc)
+    STAGE2['DR-S' + _sc] = dict(s_params='S', e_params='Q', final_params='DR-S' + _sc)
+    STAGE2['DR-Q' + _sc] = dict(p_params='Q-Simple', m_params='M', e_params='Q', final_params='DR-Q' + _sc)
+    STAGE2['DR-Q-Simple' + _sc] = dict(p_params='Q-Simple', final_params='DR-Q-Simple' + _sc)
+DIFFERENCE = ('X', 'R', 'DR')
 
 
-def load_tuned_params(path: str = TUNED_PARAMS_CSV) -> dict:
-    """{(base_learner, dataset_name): lgbm_params}, or {} if nothing is tuned yet."""
+def load_tuned_params(path: str = None) -> dict:
+    """{(base_learner, dataset_name): lgbm_params}, or {} if nothing is tuned yet;
+    EP rows also carry the sieve size ``k`` (column empty for the others). Default:
+    the base file plus TUNED_PARAMS_CSV if that differs."""
     from tune import SEARCH_SPACE  # lazy: tune imports benchmark
-    if not os.path.exists(path):
-        return {}
     out = {}
-    for _, row in pd.read_csv(path).iterrows():
-        params = {c: kind(row[c]) for c, (kind, *_) in SEARCH_SPACE.items()}
-        out[(row['learner'], row['dataset'])] = dict(params, subsample_freq=1)
+    for p in ([path] if path else dict.fromkeys([TUNED_PARAMS_BASE, TUNED_PARAMS_CSV])):
+        if not os.path.exists(p):
+            continue
+        for _, row in pd.read_csv(p).iterrows():
+            params = {c: kind(row[c]) for c, (kind, *_) in SEARCH_SPACE.items()}
+            if 'k' in row and pd.notna(row['k']):
+                params['k'] = int(row['k'])
+            out[(row['learner'], row['dataset'])] = dict(params, subsample_freq=1)
     return out
+
+
+def needs_ep_e(dataset_name: str) -> bool:
+    """Tuned EP / stage-2 learners take their e-model from the Q row where there is no
+    design propensity."""
+    return dataset_name in OBS_DATASETS or dataset_name.startswith('synthconf')
+
+
+def stage2_needs(learner: str, dataset_name: str, final: bool = True) -> set:
+    """Tuned-params rows a tuned stage-2 learner needs (``final``: incl. its own rows)."""
+    spec = STAGE2[learner]
+    rows = {r for k, r in spec.items() if (final or k not in _FINAL)
+            and (k != 'e_params' or needs_ep_e(dataset_name))}
+    if learner in DIFFERENCE:
+        rows.add('T0')  # ratio conversion
+    return {(r, dataset_name) for r in rows}
 
 
 def _fit_kwargs(learner_name: str, dataset_name: str, propensity, tuned_params: dict):
@@ -52,6 +91,18 @@ def _fit_kwargs(learner_name: str, dataset_name: str, propensity, tuned_params: 
     if base == 'T':  # two rows: one per arm
         kwargs['m1_params'] = tuned_params[('T1', dataset_name)]
         kwargs['m0_params'] = tuned_params[('T0', dataset_name)]
+    elif base == 'EP':  # nuisances: tuned T arms (+ Q's e-model); final stage + k: EP row
+        kwargs['m1_params'] = tuned_params[('T1', dataset_name)]
+        kwargs['m0_params'] = tuned_params[('T0', dataset_name)]
+        if propensity is None:
+            kwargs['e_lgbm_params'] = tuned_params[('Q', dataset_name)]
+        params = dict(tuned_params[('EP', dataset_name)])
+        kwargs['k'] = params.pop('k')
+        kwargs['lgbm_params'] = params
+    elif base in STAGE2:
+        for kw, row in STAGE2[base].items():
+            if kw != 'e_params' or propensity is None:
+                kwargs[kw] = tuned_params[(row, dataset_name)]
     elif base in ('Q', 'Q-Qini'):
         kwargs['e_lgbm_params'] = tuned_params[('Q', dataset_name)]
         kwargs['lgbm_params'] = tuned_params[('Q-Simple' if base == 'Q' else base, dataset_name)]
@@ -68,9 +119,9 @@ def ipw_weights(X_train, W_train, X_test, W_test, seed: int) -> np.ndarray:
     return np.where(W_test == 1, 1 / e_test, 1 / (1 - e_test))
 
 
-def _mu0_test(data, seed: int) -> np.ndarray:
-    """mu_0 on the test rows (control-only LightGBM default), for difference learners."""
-    mu0_model = lgb.LGBMClassifier(**LGBM_PARAMS, random_state=seed)
+def _mu0_test(data, seed: int, params: dict = None) -> np.ndarray:
+    """mu_0 on the test rows (control-only LightGBM, default or ``params``), for difference learners."""
+    mu0_model = lgb.LGBMClassifier(**{**LGBM_PARAMS, **(params or {})}, random_state=seed)
     mu0_model.fit(data.X_train[data.W_train == 0], data.Y_train[data.W_train == 0])
     return mu0_model.predict_proba(data.X_test)[:, 1].clip(EPS, None)
 
@@ -98,6 +149,7 @@ def _run_seed(dataset_name: str, run_idx: int, seed: int, learners: list, tuned_
     if data.propensity_true_train is None:
         ipw = ipw_weights(data.X_train, data.W_train, data.X_test, data.W_test, seed)
 
+    mu0_tuned = None  # tuned difference learners convert with the tuned T0 model
     rows = []
     for learner_name in learners:
         row = dict(dataset=dataset_name, learner=learner_name, run=run_idx, seed=seed, error=None, cal_error=None)
@@ -106,7 +158,12 @@ def _run_seed(dataset_name: str, run_idx: int, seed: int, learners: list, tuned_
             row['error'] = 'needs a known constant propensity'
             continue
         try:
-            tau_r = _fit_predict(data, learner_name, dataset_name, seed, tuned_params, mu0_test)
+            mu0 = mu0_test
+            if learner_name in [d + TUNED_SUFFIX for d in DIFFERENCE]:
+                if mu0_tuned is None:
+                    mu0_tuned = _mu0_test(data, seed, tuned_params[('T0', dataset_name)])
+                mu0 = mu0_tuned
+            tau_r = _fit_predict(data, learner_name, dataset_name, seed, tuned_params, mu0)
             row['frac_nonpos'] = float(np.mean(tau_r <= 0))  # share hitting the cal floor
             row['qini_ratio'] = qini_coefficient_ratio(tau_r, data.W_test, data.Y_test, mu0_true, tau_true)
             if ipw is not None:
@@ -160,6 +217,10 @@ def run_benchmark(
     needed -= {(l, ds) for l, ds in needed if l == 'T'}
     needed |= {('Q-Simple', ds) for l, ds in needed if l == 'Q'}  # Q_tuned's p-model
     needed |= {('Q', ds) for l, ds in needed if l == 'Q-Qini'}    # Q-Qini_tuned's e-model
+    needed |= {(arm, ds) for l, ds in needed if l == 'EP' for arm in ('T1', 'T0')}  # EP_tuned
+    needed |= {('Q', ds) for l, ds in needed if l == 'EP' and needs_ep_e(ds)}
+    needed |= {r for l, ds in list(needed) if l in STAGE2 for r in stage2_needs(l, ds)}
+    needed -= {(l, ds) for l, ds in needed if l == 'X'}  # X_tuned: rows X1 / X0
     missing = needed - tuned_params.keys()
     if missing:
         raise ValueError(f"No tuned params for {sorted(missing)}; run tune.py first.")

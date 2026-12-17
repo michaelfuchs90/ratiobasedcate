@@ -16,12 +16,13 @@ on log-loss tunes the effect estimate itself. The **Q-Simple-Learner** uses the 
 propensity of randomized data; in biostatistics it is known as the case-only estimator
 (Vittinghoff & Bauer 2006; Dai et al. 2018). The repository also contains the S-, T-, X-, R- and
 AIPW-DR learners, the augmented DR-S/T/Q/Q-Simple learners (Neyman-orthogonal, but not doubly
-robust in the classical sense) in direct and log scale, the ratio Qini and
+robust in the classical sense) in direct and log scale, the EP-Learner of van der Laan, Carone &
+Luedtke ([arXiv:2402.01972](https://arxiv.org/abs/2402.01972), log relative risk version), the ratio Qini and
 the calibration metrics, and the full benchmark (synthetic, randomized and observational data).
 
 ## Installation
 
-Tested with Python 3.11.
+Tested with Python 3.14.6.
 
 ```bash
 git clone https://github.com/michaelfuchs90/ratiobasedcate.git
@@ -48,8 +49,13 @@ print(calibration_ratio(tau, data.W_test, data.Y_test)['cal_binned'])
 
 Learners (`learner.ALL_LEARNER`): `S`, `T`, `X`, `R`, `DR`, `Q`, `Q-Simple`, `DR-S`, `DR-T`,
 `DR-Q`, `DR-Q-Simple` and the log-scale variants `DR-S log`, `DR-T log`, `DR-Q log`,
-`DR-Q-Simple log`. `Q-Simple` needs a known constant propensity, `DR-Q-Simple` a known propensity. Difference
+`DR-Q-Simple log` and `EP`. `Q-Simple` needs a known constant propensity, `DR-Q-Simple` a known propensity. Difference
 learners (`X`, `R`, `DR`) implement `predict_difference_cate` instead of `predict_ratio_cate`.
+
+`EP` (efficient plug-in learner) uses cross-fitted T-Learner outcome models, sieve debiasing with an
+additive cosine basis and a weighted logistic regression; its tuned version uses the tuned T-Learner
+outcome models (and the tuned propensity model of `Q` without a design propensity) and tunes its
+final stage and sieve size on the cross-validated one-step risk.
 
 ## Repository structure
 
@@ -57,11 +63,12 @@ learners (`X`, `R`, `DR`) implement `predict_difference_cate` instead of `predic
 learner.py          all learners
 metrics.py          ratio Qini (oracle and count-based, optionally IPW-weighted), calibration
 datasets.py         loaders: synthetic DGP, randomized and observational datasets
-tune.py             Optuna tuning (CV log-loss or CV Qini) -> results/tuned_params.csv
+tune.py             Optuna tuning (CV log-loss, CV Qini or, for EP, CV one-step risk) -> results/tuned_params.csv
 benchmark.py        resume-aware benchmark loop -> results/results_{synthetic,synthconf,rct,obs}.csv
 stest.py            variance factors of the corrected resampled t-test (results/stest_*.csv)
 visualization.py    figures and tables of the paper
 Benchmark.ipynb     runs everything above and writes every figure and table of paper.tex
+Benchmark.html      the executed notebook with all outputs (the .ipynb is shipped without outputs)
 results/            all result CSVs (tuning, benchmark, t-test, oracle Qini)
 figures/            the six figures as written by the notebook
 tables/             the tables as written by the notebook
@@ -103,7 +110,6 @@ training pool).
 
 Loaded datasets are cached as feather files in `data/processed/`. If you use a dataset, please
 cite its original source as well as this paper.
-RHC: Data obtained from http://biostat.mc.vanderbilt.edu/DataSets.
 
 ## Citation
 
